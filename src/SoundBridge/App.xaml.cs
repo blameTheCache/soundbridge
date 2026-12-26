@@ -128,6 +128,8 @@ public partial class App : Application, IAppShell
 
         IAudioLinkFactory links = new BluetoothAudioLinkFactory(log);
         IPhoneReachability reachability = new BluetoothPhoneReachability(log);
+        // Not when Windows started the app for a call: the link is reopened anyway once the call ends.
+        IPhoneAudioProbe? audio = AppIdentity.StartedForPhoneCall ? null : new PhoneAudioProbe();
         var title = "SoundBridge";
 #if DEBUG
         if (Environment.GetEnvironmentVariable("SOUNDBRIDGE_SIMULATE") is { Length: > 0 } script)
@@ -135,11 +137,12 @@ public partial class App : Application, IAppShell
             var simulated = new SimulatedAudioLinkFactory(script, log);
             links = simulated;
             reachability = simulated;
+            audio = null;
             title = "SoundBridge (simulated link)";
         }
 #endif
 
-        var controller = _controller = new ConnectionController(links, settings.ToReconnectPolicy(), log: log, reachability: reachability);
+        var controller = _controller = new ConnectionController(links, settings.ToReconnectPolicy(), log: log, reachability: reachability, audio: audio);
         var watcher = _watcher = new AudioSourceWatcher(log);
         var radio = _radio = new BluetoothRadioMonitor(log);
         var presence = _presence = new PhonePresenceMonitor(log);

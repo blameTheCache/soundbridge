@@ -919,7 +919,8 @@ public sealed class ConnectionControllerTests : IDisposable
         Until(() => _factory.Latest.OpenCalls == 1);
     }
 
-    private ConnectionController Create(ReconnectPolicy policy) => new(_factory, policy, _time, _log);
+    private ConnectionController Create(ReconnectPolicy policy, IPhoneAudioProbe? audio = null) =>
+        new(_factory, policy, _time, _log, audio: audio);
 
     private void Recreate(ReconnectPolicy policy)
     {
@@ -939,6 +940,158 @@ public sealed class ConnectionControllerTests : IDisposable
         }
 
         WaitFor(ConnectionPhase.WaitingForPhone);
+    }
+
+    [Fact]
+    public void A_silent_link_from_the_automatic_connect_is_opened_again_once()
+    {
+        var (audio, first) = ConnectAtSessionStartListening();
+
+        audio.Answer(false);
+
+        WaitFor(ConnectionPhase.Connecting);
+        Until(() => first.Disposed);
+        Assert.Single(_factory.Links);
+        _time.Advance(TimeSpan.FromSeconds(2));
+        _factory.Latest.CompleteOpen(LinkOpenStatus.Opened);
+        WaitFor(ConnectionPhase.Connected);
+        Assert.Equal(2, _factory.Links.Count);
+        Assert.Equal(1, audio.Calls);
+    }
+
+    [Fact]
+    public void A_link_that_is_playing_is_left_alone()
+    {
+        var (audio, link) = ConnectAtSessionStartListening();
+
+        audio.Answer(true);
+
+        Assert.False(link.Disposed);
+        Assert.Equal(ConnectionPhase.Connected, _controller.Current.Phase);
+        Assert.Single(_factory.Links);
+    }
+
+    [Fact]
+    public void A_manual_connect_is_not_listened_to()
+    {
+        var audio = new FakeAudioProbe();
+        _controller.Dispose();
+        _controller = Create(ReconnectPolicy.Default, audio: audio);
+
+        ConnectAndOpen(Phone);
+
+        Assert.Equal(0, audio.Calls);
+    }
+
+    [Fact]
+    public void Disconnecting_while_listening_stays_disconnected()
+    {
+        var (audio, _) = ConnectAtSessionStartListening();
+
+        _controller.Disconnect();
+        audio.Answer(false);
+
+        Assert.True(audio.Token.IsCancellationRequested);
+        Assert.Equal(ConnectionPhase.Disconnected, _controller.Current.Phase);
+        Assert.Single(_factory.Links);
+    }
+
+    [Fact]
+    public void A_link_that_cannot_be_listened_to_is_left_alone()
+    {
+        var (audio, link) = ConnectAtSessionStartListening();
+
+        audio.Fail();
+
+        Assert.False(link.Disposed);
+        Assert.Equal(ConnectionPhase.Connected, _controller.Current.Phase);
+    }
+
+    [Fact]
+    public void The_reopen_does_not_depend_on_automatic_reconnection()
+    {
+        var (audio, _) = ConnectAtSessionStartListening();
+        _controller.SetPolicy(ReconnectPolicy.Disabled);
+
+        audio.Answer(false);
+        WaitFor(ConnectionPhase.Connecting);
+        _controller.SetPolicy(ReconnectPolicy.Disabled);
+        _time.Advance(TimeSpan.FromSeconds(2));
+
+        Assert.Equal(2, _factory.Links.Count);
+        _factory.Latest.CompleteOpen(LinkOpenStatus.Opened);
+        WaitFor(ConnectionPhase.Connected);
+    }
+
+    [Fact]
+    public void Disconnecting_during_the_pause_before_the_reopen_opens_nothing()
+    {
+        var (audio, first) = ConnectAtSessionStartListening();
+        audio.Answer(false);
+        Until(() => first.Disposed);
+
+        _controller.Disconnect();
+        _time.Advance(TimeSpan.FromSeconds(2));
+
+        Assert.Equal(ConnectionPhase.Disconnected, _controller.Current.Phase);
+        Assert.Single(_factory.Links);
+    }
+
+    [Fact]
+    public void The_phone_that_connected_is_the_one_listened_to()
+    {
+        var audio = new FakeAudioProbe();
+        _controller.Dispose();
+        _controller = Create(ReconnectPolicy.Default, audio: audio);
+        _controller.Changed += (_, _) =>
+        {
+            if (_controller.Current is { Phase: ConnectionPhase.Connected } current && current.Device == Phone)
+            {
+                _controller.Connect(Tablet, ConnectOrigin.Manual);
+            }
+        };
+
+        _controller.Connect(Phone, ConnectOrigin.SessionStart);
+        _factory.Latest.CompleteOpen(LinkOpenStatus.Opened);
+
+        Until(() => audio.Calls == 1);
+        Assert.Equal(Phone, audio.Device);
+    }
+
+    private (FakeAudioProbe, FakeLink) ConnectAtSessionStartListening()
+    {
+        var audio = new FakeAudioProbe();
+        _controller.Dispose();
+        _controller = Create(ReconnectPolicy.Default, audio: audio);
+        _controller.Connect(Phone, ConnectOrigin.SessionStart);
+        var link = _factory.Latest;
+        link.CompleteOpen(LinkOpenStatus.Opened);
+        WaitFor(ConnectionPhase.Connected);
+        Until(() => audio.Calls == 1);
+        return (audio, link);
+    }
+
+    private sealed class FakeAudioProbe : IPhoneAudioProbe
+    {
+        private readonly TaskCompletionSource<bool> _answer = new();
+
+        public int Calls { get; private set; }
+
+        public AudioSource? Device { get; private set; }
+
+        public CancellationToken Token { get; private set; }
+
+        public Task<bool> HearsAudioAsync(AudioSource device, CancellationToken cancellationToken)
+        {
+            Device = device;
+            Token = cancellationToken;
+            Calls++;
+            return _answer.Task;
+        }
+
+        public void Answer(bool heard) => _answer.SetResult(heard);
+
+        public void Fail() => _answer.SetException(new InvalidOperationException("no meter"));
     }
 
     private FakeLink ConnectAndOpen(AudioSource device)

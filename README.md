@@ -200,6 +200,10 @@ default), the remembered phone is connected at start-up, including after a manua
 session. Turn that setting off if you want a disconnect to survive restarts. A phone that SoundBridge sees
 for the first time is never connected automatically.
 
+The first link of that automatic connect can be reported open and still carry no sound, on the phone or the
+PC. SoundBridge therefore listens to it for 5 seconds and, if nothing arrives, opens it again once. A phone
+that is just not playing gets the same short reconnection.
+
 ### Phone volume
 
 While connected, a slider under the status sets how loud the phone's music is **on this PC**. It is the

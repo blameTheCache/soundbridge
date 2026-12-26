@@ -26,6 +26,9 @@ public sealed class ConnectionController : IDisposable
 {
     private const string Category = "Connection";
 
+    // The phone needs a moment to take its audio back before it can hand it over again.
+    private static readonly TimeSpan PauseBeforeReopen = TimeSpan.FromSeconds(2);
+
     private readonly Lock _gate = new();
 
     // Held while retired links are closed. Taken before _gate, never the other way round.
@@ -35,6 +38,7 @@ public sealed class ConnectionController : IDisposable
     private readonly ILog _log;
     private readonly List<Attempt> _retired = [];
     private readonly IPhoneReachability? _reachability;
+    private readonly IPhoneAudioProbe? _audio;
 
     // Cancelled outside the lock, by Flush, so no probe callback can ever run while _gate is held.
     private readonly List<CancellationTokenSource> _retiredChecks = [];
@@ -51,6 +55,7 @@ public sealed class ConnectionController : IDisposable
     private bool _bluetoothOn = true;
     private bool _resumeOnWake;
     private bool _userDecided;
+    private bool _listenToFirstLink;
     private bool _disposed;
     private DateTimeOffset? _waitingSince;
     private DateTimeOffset _lastCheckEnded = DateTimeOffset.MinValue;
@@ -62,13 +67,17 @@ public sealed class ConnectionController : IDisposable
     /// Tells a disconnect made on the phone from a phone that went out of range. Without it every closed link
     /// is treated as lost and reconnected, subject to the policy.
     /// </param>
-    public ConnectionController(IAudioLinkFactory factory, ReconnectPolicy policy, TimeProvider? time = null, ILog? log = null, IPhoneReachability? reachability = null)
+    /// <param name="audio">
+    /// Listens to the first link of the session's automatic connect, which is opened again if it carries no sound.
+    /// </param>
+    public ConnectionController(IAudioLinkFactory factory, ReconnectPolicy policy, TimeProvider? time = null, ILog? log = null, IPhoneReachability? reachability = null, IPhoneAudioProbe? audio = null)
     {
         _factory = factory;
         _policy = policy;
         _time = time ?? TimeProvider.System;
         _log = log ?? NullLog.Instance;
         _reachability = reachability;
+        _audio = audio;
     }
 
     /// <summary>
@@ -127,6 +136,7 @@ public sealed class ConnectionController : IDisposable
             _device = device;
             _resumeOnWake = false;
             _recoverable = origin == ConnectOrigin.SessionStart;
+            _listenToFirstLink = origin == ConnectOrigin.SessionStart;
 
             if (_bluetoothOn)
             {
@@ -428,6 +438,7 @@ public sealed class ConnectionController : IDisposable
             result = new LinkOpenResult(LinkOpenStatus.Failed, ex.Message);
         }
 
+        AudioSource? listenTo = null;
         lock (_gate)
         {
             if (!ReferenceEquals(_attempt, attempt))
@@ -451,6 +462,9 @@ public sealed class ConnectionController : IDisposable
                     MaxRetries = _policy.MaxRetries,
                     ConnectedAt = _time.GetLocalNow(),
                 });
+                // Taken now: a listener of Changed may have moved to another phone by the time this is used.
+                listenTo = _listenToFirstLink && _audio is not null ? _device : null;
+                _listenToFirstLink = false;
             }
             else
             {
@@ -477,6 +491,73 @@ public sealed class ConnectionController : IDisposable
         }
 
         Flush(null);
+        if (listenTo is not null)
+        {
+            await ListenToFirstLinkAsync(attempt, listenTo).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Opens the link again, once, if no sound arrives over it. See <see cref="IPhoneAudioProbe"/>.</summary>
+    private async Task ListenToFirstLinkAsync(Attempt attempt, AudioSource device)
+    {
+        try
+        {
+            // The attempt's token ends the listening as soon as anything else retires the link.
+            if (await _audio!.HearsAudioAsync(device, attempt.Token).ConfigureAwait(false))
+            {
+                return;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        catch (Exception ex)
+        {
+            _log.Warn(Category, $"Could not listen for the phone's audio, leaving the link as it is: {ex.Message}");
+            return;
+        }
+
+        lock (_gate)
+        {
+            if (!ReferenceEquals(_attempt, attempt) || _current.Phase != ConnectionPhase.Connected)
+            {
+                return;
+            }
+
+            _log.Info(Category, $"No sound from '{_device!.Name}' since the automatic connect; opening the link again.");
+            StopActivityLocked();
+
+            // Part of connecting, not a reconnection after a loss, so the reconnect settings do not govern it.
+            var epoch = ++_epoch;
+            SetLocked(new ConnectionSnapshot
+            {
+                Phase = ConnectionPhase.Connecting,
+                Device = _device,
+                MaxRetries = _policy.MaxRetries,
+            });
+            _retryTimer = _time.CreateTimer(OnReopenTimer, epoch, PauseBeforeReopen, Timeout.InfiniteTimeSpan);
+        }
+
+        Flush(null);
+    }
+
+    private void OnReopenTimer(object? state)
+    {
+        Attempt? toStart;
+        lock (_gate)
+        {
+            if ((long)state! != _epoch || _current.Phase != ConnectionPhase.Connecting)
+            {
+                return;
+            }
+
+            _retryTimer?.Dispose();
+            _retryTimer = null;
+            toStart = BeginAttemptLocked(retry: 0);
+        }
+
+        Flush(toStart);
     }
 
     private void OnLinkClosed(Attempt attempt)
