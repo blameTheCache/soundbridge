@@ -1,8 +1,11 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Windows.Interop;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using Microsoft.Win32;
 using SoundBridge.Core.Diagnostics;
+using SoundBridge.Core.Shell;
 using SoundBridge.UI;
 
 namespace SoundBridge.Platform;
@@ -36,18 +39,26 @@ internal sealed class TrayIcon : IDisposable
     private const int NiifLargeIcon = 0x20;
     private const int NotifyIconVersion4 = 4;
     private const int SmCxSmallIcon = 49;
+    private const int RetryLimit = 60;
+
+    private static readonly TimeSpan RetryDelay = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan SlowRequest = TimeSpan.FromSeconds(1);
 
     private readonly ILog _log;
     private readonly HwndSource _window;
     private readonly int _taskbarCreated;
     private nint _icon;
     private string _tooltip = "SoundBridge";
-    private bool _added;
+    private readonly NotifyIconLifetime _lifetime;
+    private readonly DispatcherTimer _retry = new() { Interval = RetryDelay };
+    private int _retries;
     private bool _disposed;
 
     public TrayIcon(ILog log)
     {
         _log = log;
+        _lifetime = new NotifyIconLifetime(Send, log);
+        _retry.Tick += (_, _) => Retry();
         var parameters = new HwndSourceParameters("SoundBridge.Tray")
         {
             Width = 0,
@@ -93,31 +104,14 @@ internal sealed class TrayIcon : IDisposable
         _icon = CreateIcon(image);
         _tooltip = Truncate(tooltip, 127);
 
-        var data = NewData(NifMessage | NifIcon | NifTip | NifShowTip);
-        if (_added && Shell_NotifyIcon(NimModify, ref data))
-        {
-            Destroy(previous);
-            return;
-        }
-
-        // First use, or Explorer restarted and forgot the icon.
-        _added = Shell_NotifyIcon(NimAdd, ref data);
-        if (_added)
-        {
-            data.uVersion = NotifyIconVersion4;
-            Shell_NotifyIcon(NimSetVersion, ref data);
-        }
-        else
-        {
-            _log.Warn(Category, $"The tray icon could not be added (error {Marshal.GetLastWin32Error()}).");
-        }
-
+        _retries = 0;
+        ShowOrRetry();
         Destroy(previous);
     }
 
     public void ShowNotification(string title, string text)
     {
-        if (_disposed || !_added)
+        if (_disposed || !_lifetime.IsShown)
         {
             return;
         }
@@ -137,12 +131,8 @@ internal sealed class TrayIcon : IDisposable
         }
 
         _disposed = true;
-        if (_added)
-        {
-            var data = NewData(0);
-            Shell_NotifyIcon(NimDelete, ref data);
-        }
-
+        _retry.Stop();
+        _lifetime.Remove();
         Destroy(_icon);
         _icon = 0;
         _window.RemoveHook(WndProc);
@@ -170,7 +160,8 @@ internal sealed class TrayIcon : IDisposable
         }
         else if (message == _taskbarCreated && _taskbarCreated != 0)
         {
-            _added = false;
+            _log.Info(Category, "The taskbar restarted; adding the tray icon again.");
+            _lifetime.Forget();
             TaskbarThemeChanged?.Invoke(this, EventArgs.Empty);
         }
         else if (message == WmSettingChange && lParam != 0 && Marshal.PtrToStringUni(lParam) == "ImmersiveColorSet")
@@ -179,6 +170,65 @@ internal sealed class TrayIcon : IDisposable
         }
 
         return 0;
+    }
+
+    /// <summary>
+    /// Nothing else would try again until the connection state changes, and without the icon a hidden
+    /// window cannot be reached.
+    /// </summary>
+    private void ShowOrRetry()
+    {
+        _lifetime.Show();
+        _retry.IsEnabled = !_lifetime.IsReady && _retries < RetryLimit;
+    }
+
+    private void Retry()
+    {
+        if (++_retries >= RetryLimit)
+        {
+            _log.Error(Category, $"The tray icon is still not ready after {RetryLimit} attempts.");
+        }
+
+        ShowOrRetry();
+    }
+
+    private bool Send(NotifyIconRequest request)
+    {
+        var watch = Stopwatch.StartNew();
+        var succeeded = SendToShell(request, out var error);
+
+        // A modify that fails before the icon was added is expected; everything else unusual is recorded.
+        var expected = request == NotifyIconRequest.Modify && !_lifetime.IsShown;
+        if (watch.Elapsed >= SlowRequest || (!succeeded && !expected))
+        {
+            _log.Warn(Category, $"Tray icon {request}: {(succeeded ? "succeeded" : "failed")} after {watch.ElapsedMilliseconds} ms (error {error}).");
+        }
+
+        return succeeded;
+    }
+
+    private bool SendToShell(NotifyIconRequest request, out int error)
+    {
+        var data = NewData(NifMessage | NifIcon | NifTip | NifShowTip);
+        var message = request switch
+        {
+            NotifyIconRequest.Add => NimAdd,
+            NotifyIconRequest.Modify => NimModify,
+            NotifyIconRequest.Delete => NimDelete,
+            _ => NimSetVersion,
+        };
+        if (request == NotifyIconRequest.Delete)
+        {
+            data.uFlags = 0;
+        }
+        else if (request == NotifyIconRequest.SetVersion)
+        {
+            data.uVersion = NotifyIconVersion4;
+        }
+
+        var succeeded = Shell_NotifyIcon(message, ref data);
+        error = succeeded ? 0 : Marshal.GetLastWin32Error();
+        return succeeded;
     }
 
     private NotifyIconData NewData(int flags) => new()
