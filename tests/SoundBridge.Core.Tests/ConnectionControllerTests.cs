@@ -1152,6 +1152,19 @@ public sealed class ConnectionControllerTests : IDisposable
     }
 
     [Fact]
+    public void The_watch_ends_when_Windows_keeps_being_unable_to_say()
+    {
+        var (audio, _) = ConnectAtSessionStartListening();
+        audio.Answer(true);
+        Watch(audio, new(Sending: null, Audible: false), samples: 10);
+
+        _time.Advance(TimeSpan.FromSeconds(10));
+        Thread.Sleep(50);
+
+        Assert.Equal(10, audio.Samples);
+    }
+
+    [Fact]
     public void A_failed_sample_does_not_end_the_watch()
     {
         var (audio, _) = ConnectAtSessionStartListening();

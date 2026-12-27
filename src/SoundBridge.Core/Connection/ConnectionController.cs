@@ -35,6 +35,10 @@ public sealed class ConnectionController : IDisposable
     private const int SilentSamplesBeforeRestart = 2;
     private const int RestartsPerStream = 2;
 
+    // Looks in a row that Windows may leave unanswered before the watch is given up: it could never act, and
+    // asking the driver every second is not free.
+    private const int UnknownSamplesBeforeGivingUp = 10;
+
     private readonly Lock _gate = new();
 
     // Held while retired links are closed. Taken before _gate, never the other way round.
@@ -595,7 +599,7 @@ public sealed class ConnectionController : IDisposable
         var sending = heard;
         var silent = 0;
         var restarts = 0;
-        var unknownLogged = false;
+        var unknown = 0;
         var failureLogged = false;
 
         while (true)
@@ -606,14 +610,16 @@ public sealed class ConnectionController : IDisposable
                 var sample = await _audio!.SampleAsync(device, attempt.Token).ConfigureAwait(false);
                 if (sample.Sending is not { } isSending)
                 {
-                    if (!unknownLogged)
+                    if (++unknown < UnknownSamplesBeforeGivingUp)
                     {
-                        unknownLogged = true;
-                        _log.Info(Category, $"Windows does not say whether '{device.Name}' is sending audio.");
+                        continue;
                     }
 
-                    continue;
+                    _log.Info(Category, $"Windows does not say whether '{device.Name}' is sending audio; no longer watching this link.");
+                    return;
                 }
+
+                unknown = 0;
 
                 if (!isSending)
                 {

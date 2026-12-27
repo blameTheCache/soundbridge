@@ -214,7 +214,8 @@ phone's speaker may take over for a moment.
 While the link stays open, SoundBridge looks once a second whether the phone is sending. When it starts to send
 and no sound arrives within about 2 seconds, the stream is restarted the same way, at most twice. The log
 (`%LOCALAPPDATA%\SoundBridge\logs`) records when the phone started and stopped sending, whether sound arrived,
-and on which output device.
+and on which output device. On a PC where Windows does not say whether the
+phone is sending, this watch ends after 10 seconds.
 
 ### Phone volume
 
