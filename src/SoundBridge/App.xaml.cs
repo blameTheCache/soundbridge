@@ -95,6 +95,9 @@ public partial class App : Application, IAppShell
             log.Warn(Category, "Another program holds the names SoundBridge uses to keep to one copy, and no other SoundBridge is running. Starting anyway; a second copy would not be stopped.");
         }
 
+        StartupReport.Write(log, e.Args);
+        SessionEnding += (_, args) => log.Info(Category, $"Windows is ending the session ({args.ReasonSessionEnding}).");
+
         DispatcherUnhandledException += (_, args) =>
         {
             // A UI fault should not cut the audio link; record it and carry on.
@@ -128,8 +131,7 @@ public partial class App : Application, IAppShell
 
         IAudioLinkFactory links = new BluetoothAudioLinkFactory(log);
         IPhoneReachability reachability = new BluetoothPhoneReachability(log);
-        // Not when Windows started the app for a call: the link is reopened anyway once the call ends.
-        IPhoneAudioProbe? audio = AppIdentity.StartedForPhoneCall ? null : new PhoneAudioProbe();
+        IPhoneAudioProbe? audio = new PhoneAudioProbe(log);
         var title = "SoundBridge";
 #if DEBUG
         if (Environment.GetEnvironmentVariable("SOUNDBRIDGE_SIMULATE") is { Length: > 0 } script)
@@ -142,7 +144,9 @@ public partial class App : Application, IAppShell
         }
 #endif
 
-        var controller = _controller = new ConnectionController(links, settings.ToReconnectPolicy(), log: log, reachability: reachability, audio: audio);
+        var controller = _controller = new ConnectionController(links, settings.ToReconnectPolicy(), log: log, reachability: reachability, audio: audio,
+            // Not when Windows started the app for a call: the link is reopened anyway once the call ends.
+            reopenSilentLink: !AppIdentity.StartedForPhoneCall);
         var watcher = _watcher = new AudioSourceWatcher(log);
         var radio = _radio = new BluetoothRadioMonitor(log);
         var presence = _presence = new PhonePresenceMonitor(log);
@@ -220,7 +224,7 @@ public partial class App : Application, IAppShell
         _watcher?.Dispose();
         _radio?.Dispose();
         _tray?.Dispose();
-        _log?.Info(Category, "Stopped.");
+        _log?.Info(Category, $"Stopped (process {Environment.ProcessId}).");
         _log?.Dispose();
         _instance?.Dispose();
         base.OnExit(e);

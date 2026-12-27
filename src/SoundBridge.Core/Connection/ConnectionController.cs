@@ -29,6 +29,12 @@ public sealed class ConnectionController : IDisposable
     // The phone needs a moment to take its audio back before it can hand it over again.
     private static readonly TimeSpan PauseBeforeReopen = TimeSpan.FromSeconds(2);
 
+    // How often an open link is looked at, how many silent looks in a row make a stalled stream, and how often
+    // one stream is restarted before it is left as it is.
+    private static readonly TimeSpan WatchEvery = TimeSpan.FromSeconds(1);
+    private const int SilentSamplesBeforeRestart = 2;
+    private const int RestartsPerStream = 2;
+
     private readonly Lock _gate = new();
 
     // Held while retired links are closed. Taken before _gate, never the other way round.
@@ -39,6 +45,7 @@ public sealed class ConnectionController : IDisposable
     private readonly List<Attempt> _retired = [];
     private readonly IPhoneReachability? _reachability;
     private readonly IPhoneAudioProbe? _audio;
+    private readonly bool _reopenSilentLink;
 
     // Cancelled outside the lock, by Flush, so no probe callback can ever run while _gate is held.
     private readonly List<CancellationTokenSource> _retiredChecks = [];
@@ -68,9 +75,15 @@ public sealed class ConnectionController : IDisposable
     /// is treated as lost and reconnected, subject to the policy.
     /// </param>
     /// <param name="audio">
-    /// Listens to the first link of the session's automatic connect, which is opened again if it carries no sound.
+    /// Listens to every link that opens, restarts the stream of a silent one and keeps watching it for as long
+    /// as it stays open. The first link of the session's automatic connect is also opened again if it stays
+    /// silent.
     /// </param>
-    public ConnectionController(IAudioLinkFactory factory, ReconnectPolicy policy, TimeProvider? time = null, ILog? log = null, IPhoneReachability? reachability = null, IPhoneAudioProbe? audio = null)
+    /// <param name="reopenSilentLink">
+    /// False leaves a silent first link open. For a start made for a phone call, whose link is reopened when the
+    /// call ends anyway.
+    /// </param>
+    public ConnectionController(IAudioLinkFactory factory, ReconnectPolicy policy, TimeProvider? time = null, ILog? log = null, IPhoneReachability? reachability = null, IPhoneAudioProbe? audio = null, bool reopenSilentLink = true)
     {
         _factory = factory;
         _policy = policy;
@@ -78,6 +91,7 @@ public sealed class ConnectionController : IDisposable
         _log = log ?? NullLog.Instance;
         _reachability = reachability;
         _audio = audio;
+        _reopenSilentLink = reopenSilentLink;
     }
 
     /// <summary>
@@ -439,6 +453,7 @@ public sealed class ConnectionController : IDisposable
         }
 
         AudioSource? listenTo = null;
+        var reopenIfSilent = false;
         lock (_gate)
         {
             if (!ReferenceEquals(_attempt, attempt))
@@ -463,7 +478,8 @@ public sealed class ConnectionController : IDisposable
                     ConnectedAt = _time.GetLocalNow(),
                 });
                 // Taken now: a listener of Changed may have moved to another phone by the time this is used.
-                listenTo = _listenToFirstLink && _audio is not null ? _device : null;
+                listenTo = _audio is not null ? _device : null;
+                reopenIfSilent = _listenToFirstLink && _reopenSilentLink;
                 _listenToFirstLink = false;
             }
             else
@@ -493,31 +509,58 @@ public sealed class ConnectionController : IDisposable
         Flush(null);
         if (listenTo is not null)
         {
-            await ListenToFirstLinkAsync(attempt, listenTo).ConfigureAwait(false);
+            await ListenToLinkAsync(attempt, listenTo, reopenIfSilent).ConfigureAwait(false);
         }
     }
 
-    /// <summary>Opens the link again, once, if no sound arrives over it. See <see cref="IPhoneAudioProbe"/>.</summary>
-    private async Task ListenToFirstLinkAsync(Attempt attempt, AudioSource device)
+    /// <summary>
+    /// Restarts the stream of a link that no sound arrives over, with <paramref name="reopenIfSilent"/> opens
+    /// the link again, once, if that did not help, and otherwise watches the link for as long as it is open.
+    /// The attempt's token ends all of it as soon as anything retires the link. See <see cref="IPhoneAudioProbe"/>.
+    /// </summary>
+    private async Task ListenToLinkAsync(Attempt attempt, AudioSource device, bool reopenIfSilent)
     {
         try
         {
-            // The attempt's token ends the listening as soon as anything else retires the link.
-            if (await _audio!.HearsAudioAsync(device, attempt.Token).ConfigureAwait(false))
+            var heard = false;
+            try
             {
-                return;
+                heard = await _audio!.HearsAudioAsync(device, attempt.Token).ConfigureAwait(false);
+                if (!heard)
+                {
+                    _log.Info(Category, $"No sound from '{device.Name}' on the new link; muting and unmuting its stream.");
+                    await _audio.RestartStreamAsync(device, attempt.Token).ConfigureAwait(false);
+                    heard = await _audio.HearsAudioAsync(device, attempt.Token).ConfigureAwait(false);
+                    if (heard)
+                    {
+                        _log.Info(Category, $"Sound arrived from '{device.Name}' after its stream was restarted.");
+                    }
+                    else if (reopenIfSilent)
+                    {
+                        ReopenSilentLink(attempt);
+                        return;
+                    }
+                    else
+                    {
+                        _log.Info(Category, $"Still no sound from '{device.Name}'; leaving the link open and watching it.");
+                    }
+                }
             }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // Windows' audio system may not be ready yet, right after sign-in. The watch below still applies.
+                _log.Warn(Category, $"Could not listen for the phone's audio, leaving the link as it is: {ex.Message}");
+            }
+
+            await WatchStreamAsync(attempt, device, heard).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
-            return;
         }
-        catch (Exception ex)
-        {
-            _log.Warn(Category, $"Could not listen for the phone's audio, leaving the link as it is: {ex.Message}");
-            return;
-        }
+    }
 
+    private void ReopenSilentLink(Attempt attempt)
+    {
         lock (_gate)
         {
             if (!ReferenceEquals(_attempt, attempt) || _current.Phase != ConnectionPhase.Connected)
@@ -540,6 +583,87 @@ public sealed class ConnectionController : IDisposable
         }
 
         Flush(null);
+    }
+
+    /// <summary>
+    /// The phone can start sending long after it connected, and that stream can stall as well. Each time it
+    /// starts, it is restarted if no sound arrives. A pause in a stream that was heard is left alone.
+    /// </summary>
+    private async Task WatchStreamAsync(Attempt attempt, AudioSource device, bool heard)
+    {
+        // A link that was just heard is in the middle of a stream that works.
+        var sending = heard;
+        var silent = 0;
+        var restarts = 0;
+        var unknownLogged = false;
+        var failureLogged = false;
+
+        while (true)
+        {
+            await Task.Delay(WatchEvery, _time, attempt.Token).ConfigureAwait(false);
+            try
+            {
+                var sample = await _audio!.SampleAsync(device, attempt.Token).ConfigureAwait(false);
+                if (sample.Sending is not { } isSending)
+                {
+                    if (!unknownLogged)
+                    {
+                        unknownLogged = true;
+                        _log.Info(Category, $"Windows does not say whether '{device.Name}' is sending audio.");
+                    }
+
+                    continue;
+                }
+
+                if (!isSending)
+                {
+                    if (sending)
+                    {
+                        _log.Info(Category, $"'{device.Name}' stopped sending audio{(heard ? string.Empty : " without any sound having arrived")}.");
+                    }
+
+                    sending = heard = false;
+                    silent = restarts = 0;
+                    continue;
+                }
+
+                if (!sending)
+                {
+                    sending = true;
+                    _log.Info(Category, $"'{device.Name}' started sending audio.");
+                }
+
+                if (heard)
+                {
+                    continue;
+                }
+
+                if (sample.Audible)
+                {
+                    heard = true;
+                    _log.Info(Category, $"Sound is arriving from '{device.Name}'.");
+                    continue;
+                }
+
+                if (restarts == RestartsPerStream || ++silent < SilentSamplesBeforeRestart)
+                {
+                    continue;
+                }
+
+                silent = 0;
+                restarts++;
+                _log.Warn(Category, $"'{device.Name}' is sending audio but none arrives; restarting its stream ({restarts} of {RestartsPerStream}).");
+                await _audio.RestartStreamAsync(device, attempt.Token).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                if (!failureLogged)
+                {
+                    failureLogged = true;
+                    _log.Warn(Category, $"Could not look at the phone's stream: {ex.Message}");
+                }
+            }
+        }
     }
 
     private void OnReopenTimer(object? state)

@@ -943,11 +943,26 @@ public sealed class ConnectionControllerTests : IDisposable
     }
 
     [Fact]
+    public void A_silent_link_has_its_stream_restarted_before_anything_else()
+    {
+        var (audio, link) = ConnectAtSessionStartListening();
+
+        audio.Answer(false);
+        Until(() => audio.Calls == 2);
+        audio.Answer(true);
+
+        Assert.Equal(1, audio.Restarts);
+        Assert.False(link.Disposed);
+        Assert.Equal(ConnectionPhase.Connected, _controller.Current.Phase);
+        Assert.Single(_factory.Links);
+    }
+
+    [Fact]
     public void A_silent_link_from_the_automatic_connect_is_opened_again_once()
     {
         var (audio, first) = ConnectAtSessionStartListening();
 
-        audio.Answer(false);
+        StaySilent(audio);
 
         WaitFor(ConnectionPhase.Connecting);
         Until(() => first.Disposed);
@@ -955,8 +970,13 @@ public sealed class ConnectionControllerTests : IDisposable
         _time.Advance(TimeSpan.FromSeconds(2));
         _factory.Latest.CompleteOpen(LinkOpenStatus.Opened);
         WaitFor(ConnectionPhase.Connected);
+        Until(() => audio.Calls == 3);
+        StaySilent(audio);
+
+        Assert.Equal(2, audio.Restarts);
         Assert.Equal(2, _factory.Links.Count);
-        Assert.Equal(1, audio.Calls);
+        Assert.False(_factory.Latest.Disposed);
+        Assert.Equal(ConnectionPhase.Connected, _controller.Current.Phase);
     }
 
     [Fact]
@@ -966,21 +986,27 @@ public sealed class ConnectionControllerTests : IDisposable
 
         audio.Answer(true);
 
+        Assert.Equal(0, audio.Restarts);
         Assert.False(link.Disposed);
         Assert.Equal(ConnectionPhase.Connected, _controller.Current.Phase);
         Assert.Single(_factory.Links);
     }
 
     [Fact]
-    public void A_manual_connect_is_not_listened_to()
+    public void A_silent_manual_connect_has_its_stream_restarted_but_is_not_reopened()
     {
         var audio = new FakeAudioProbe();
         _controller.Dispose();
         _controller = Create(ReconnectPolicy.Default, audio: audio);
+        var link = ConnectAndOpen(Phone);
+        Until(() => audio.Calls == 1);
 
-        ConnectAndOpen(Phone);
+        StaySilent(audio);
 
-        Assert.Equal(0, audio.Calls);
+        Assert.Equal(1, audio.Restarts);
+        Assert.False(link.Disposed);
+        Assert.Equal(ConnectionPhase.Connected, _controller.Current.Phase);
+        Assert.Single(_factory.Links);
     }
 
     [Fact]
@@ -1008,12 +1034,24 @@ public sealed class ConnectionControllerTests : IDisposable
     }
 
     [Fact]
+    public void A_link_that_cannot_be_listened_to_at_first_is_still_watched()
+    {
+        var (audio, link) = ConnectAtSessionStartListening();
+        audio.Fail();
+
+        Watch(audio, new(Sending: true, Audible: false), samples: 2);
+
+        Assert.Equal(1, audio.Restarts);
+        Assert.False(link.Disposed);
+    }
+
+    [Fact]
     public void The_reopen_does_not_depend_on_automatic_reconnection()
     {
         var (audio, _) = ConnectAtSessionStartListening();
         _controller.SetPolicy(ReconnectPolicy.Disabled);
 
-        audio.Answer(false);
+        StaySilent(audio);
         WaitFor(ConnectionPhase.Connecting);
         _controller.SetPolicy(ReconnectPolicy.Disabled);
         _time.Advance(TimeSpan.FromSeconds(2));
@@ -1027,7 +1065,7 @@ public sealed class ConnectionControllerTests : IDisposable
     public void Disconnecting_during_the_pause_before_the_reopen_opens_nothing()
     {
         var (audio, first) = ConnectAtSessionStartListening();
-        audio.Answer(false);
+        StaySilent(audio);
         Until(() => first.Disposed);
 
         _controller.Disconnect();
@@ -1058,6 +1096,133 @@ public sealed class ConnectionControllerTests : IDisposable
         Assert.Equal(Phone, audio.Device);
     }
 
+    [Fact]
+    public void A_stream_that_starts_later_and_stays_silent_is_restarted_at_most_twice()
+    {
+        var (audio, _) = ConnectAtSessionStartListening();
+        audio.Answer(true);
+        Watch(audio, new(Sending: false, Audible: false), samples: 2);
+        Assert.Equal(0, audio.Restarts);
+
+        Watch(audio, new(Sending: true, Audible: false), samples: 10);
+
+        Assert.Equal(2, audio.Restarts);
+        Assert.Single(_factory.Links);
+        Assert.Equal(ConnectionPhase.Connected, _controller.Current.Phase);
+    }
+
+    [Fact]
+    public void A_pause_in_a_stream_that_was_heard_is_left_alone()
+    {
+        var (audio, _) = ConnectAtSessionStartListening();
+        audio.Answer(true);
+
+        Watch(audio, new(Sending: true, Audible: false), samples: 10);
+
+        Assert.Equal(0, audio.Restarts);
+    }
+
+    [Fact]
+    public void Each_new_stream_is_judged_on_its_own()
+    {
+        var (audio, _) = ConnectAtSessionStartListening();
+        audio.Answer(true);
+        Watch(audio, new(Sending: false, Audible: false), samples: 1);
+        Watch(audio, new(Sending: true, Audible: false), samples: 2);
+        Assert.Equal(1, audio.Restarts);
+        Watch(audio, new(Sending: true, Audible: true), samples: 1);
+        Watch(audio, new(Sending: true, Audible: false), samples: 5);
+        Assert.Equal(1, audio.Restarts);
+
+        Watch(audio, new(Sending: false, Audible: false), samples: 1);
+        Watch(audio, new(Sending: true, Audible: false), samples: 2);
+
+        Assert.Equal(2, audio.Restarts);
+    }
+
+    [Fact]
+    public void Nothing_is_restarted_when_Windows_cannot_say_whether_the_phone_is_sending()
+    {
+        var (audio, _) = ConnectAtSessionStartListening();
+        audio.Answer(true);
+
+        Watch(audio, new(Sending: null, Audible: false), samples: 10);
+
+        Assert.Equal(0, audio.Restarts);
+    }
+
+    [Fact]
+    public void A_failed_sample_does_not_end_the_watch()
+    {
+        var (audio, _) = ConnectAtSessionStartListening();
+        audio.Answer(true);
+        audio.SampleFails = true;
+        Watch(audio, new(Sending: true, Audible: false), samples: 2);
+        audio.SampleFails = false;
+
+        Watch(audio, new(Sending: false, Audible: false), samples: 1);
+        Watch(audio, new(Sending: true, Audible: false), samples: 2);
+
+        Assert.Equal(1, audio.Restarts);
+    }
+
+    [Fact]
+    public void Disconnecting_ends_the_watch()
+    {
+        var (audio, _) = ConnectAtSessionStartListening();
+        audio.Answer(true);
+        Watch(audio, new(Sending: false, Audible: false), samples: 1);
+
+        _controller.Disconnect();
+        var taken = audio.Samples;
+        _time.Advance(TimeSpan.FromSeconds(10));
+        Thread.Sleep(50);
+
+        Assert.True(audio.Token.IsCancellationRequested);
+        Assert.Equal(taken, audio.Samples);
+    }
+
+    [Fact]
+    public void A_link_opened_for_a_call_is_watched_but_never_reopened()
+    {
+        var audio = new FakeAudioProbe();
+        _controller.Dispose();
+        _controller = new(_factory, ReconnectPolicy.Default, _time, _log, audio: audio, reopenSilentLink: false);
+        _controller.Connect(Phone, ConnectOrigin.SessionStart);
+        _factory.Latest.CompleteOpen(LinkOpenStatus.Opened);
+        Until(() => audio.Calls == 1);
+
+        StaySilent(audio);
+        Watch(audio, new(Sending: false, Audible: false), samples: 1);
+
+        Assert.Equal(1, audio.Restarts);
+        Assert.Single(_factory.Links);
+        Assert.Equal(ConnectionPhase.Connected, _controller.Current.Phase);
+    }
+
+    /// <summary>Lets the watch over the open link take this many readings of <paramref name="sample"/>.</summary>
+    private void Watch(FakeAudioProbe audio, StreamSample sample, int samples)
+    {
+        // The watch takes one reading, acts on it and only then arms its next timer, so advance until it has.
+        for (var i = 0; i < samples; i++)
+        {
+            var next = audio.Samples + 1;
+            audio.Sample = sample;
+            Until(() =>
+            {
+                if (audio.Samples < next)
+                {
+                    _time.Advance(TimeSpan.FromSeconds(1));
+                }
+
+                return audio.Samples >= next;
+            });
+        }
+
+        // The last reading is acted on just after it is handed over.
+        Thread.Sleep(20);
+    }
+
     private (FakeAudioProbe, FakeLink) ConnectAtSessionStartListening()
     {
         var audio = new FakeAudioProbe();
@@ -1071,11 +1236,22 @@ public sealed class ConnectionControllerTests : IDisposable
         return (audio, link);
     }
 
+    /// <summary>Listens twice without hearing anything, with the stream restarted in between.</summary>
+    private static void StaySilent(FakeAudioProbe audio)
+    {
+        var calls = audio.Calls;
+        audio.Answer(false);
+        Until(() => audio.Calls == calls + 1);
+        audio.Answer(false);
+    }
+
     private sealed class FakeAudioProbe : IPhoneAudioProbe
     {
-        private readonly TaskCompletionSource<bool> _answer = new();
+        private TaskCompletionSource<bool> _answer = new();
 
         public int Calls { get; private set; }
+
+        public int Restarts { get; private set; }
 
         public AudioSource? Device { get; private set; }
 
@@ -1083,10 +1259,33 @@ public sealed class ConnectionControllerTests : IDisposable
 
         public Task<bool> HearsAudioAsync(AudioSource device, CancellationToken cancellationToken)
         {
+            var answer = new TaskCompletionSource<bool>();
+            _answer = answer;
             Device = device;
             Token = cancellationToken;
             Calls++;
-            return _answer.Task;
+            return answer.Task;
+        }
+
+        public Task RestartStreamAsync(AudioSource device, CancellationToken cancellationToken)
+        {
+            Restarts++;
+            return Task.CompletedTask;
+        }
+
+        public int Samples { get; private set; }
+
+        public StreamSample Sample { get; set; } = new(Sending: false, Audible: false);
+
+        public bool SampleFails { get; set; }
+
+        public Task<StreamSample> SampleAsync(AudioSource device, CancellationToken cancellationToken)
+        {
+            Token = cancellationToken;
+            var sample = Sample;
+            var fails = SampleFails;
+            Samples++;
+            return fails ? Task.FromException<StreamSample>(new InvalidOperationException("no endpoint")) : Task.FromResult(sample);
         }
 
         public void Answer(bool heard) => _answer.SetResult(heard);

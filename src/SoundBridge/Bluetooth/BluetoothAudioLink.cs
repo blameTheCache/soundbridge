@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using SoundBridge.Core.Connection;
 using SoundBridge.Core.Diagnostics;
 using Windows.Media.Audio;
@@ -84,8 +85,11 @@ internal sealed class BluetoothAudioLink(AudioSource device, ILog log) : IAudioL
         try
         {
             // Start tells Windows this app wants audio from the device; Open establishes the stream.
+            var clock = Stopwatch.StartNew();
             await connection.StartAsync().AsTask(cancellationToken).ConfigureAwait(false);
+            var started = clock.ElapsedMilliseconds;
             var result = await connection.OpenAsync().AsTask(cancellationToken).ConfigureAwait(false);
+            log.Info(Category, $"Open returned {result.Status} for '{device.Name}' (start {started} ms, open {clock.ElapsedMilliseconds - started} ms, error 0x{result.ExtendedError?.HResult ?? 0:X8}, state {connection.State}).");
 
             return result.Status switch
             {

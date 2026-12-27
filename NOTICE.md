@@ -38,6 +38,15 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## AudioPlaybackConnector2
+
+How SoundBridge gets a stalled stream moving follows
+[AudioPlaybackConnector2](https://github.com/N0ahTM/AudioPlaybackConnector2): reading whether the phone is
+sending from the jack description of its "A2DP SNK" input, and muting and unmuting the audio session so that
+Windows stops and starts it. Written anew in C# in `src/SoundBridge/Platform`; no upstream source files are
+included. AudioPlaybackConnector2 is distributed under the MIT License, the same text as above, with the line
+`Copyright (c) 2026 Noah Meyer`.
+
 ## Microsoft .NET and the Windows SDK projections
 
 SoundBridge runs on .NET and calls Windows Runtime APIs through Microsoft's Windows SDK projection

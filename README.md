@@ -149,9 +149,10 @@ While the phone is playing, a ring of coloured bars moves around the phone on th
 - **Scale.** Music stays in a narrow band of loudness, so the ring stretches the band in use across the
   bars' full travel. The readings are not altered, only the scale they are drawn on.
 - **Cost.** The level is sampled about thirty times a second, and only while the window is on screen and
-  the link is open. Hidden in the tray, SoundBridge samples nothing, so the tray icon and tooltip say
+  the link is open. Hidden in the tray, SoundBridge draws nothing and only takes the once-a-second look
+  described under [A link that carries no sound](#a-link-that-carries-no-sound), so the tray icon and tooltip say
   "Connected" rather than "Playing". Measured on hardware with real audio: about 3% of one processor core
-  while the ring animates, and none while nothing is playing.
+  while the ring animates. The once-a-second look costs about 0.2%.
 - **Audio is not captured.** Only the level Windows already computes is read.
 
 ### Automatic reconnection
@@ -200,9 +201,20 @@ default), the remembered phone is connected at start-up, including after a manua
 session. Turn that setting off if you want a disconnect to survive restarts. A phone that SoundBridge sees
 for the first time is never connected automatically.
 
-The first link of that automatic connect can be reported open and still carry no sound, on the phone or the
-PC. SoundBridge therefore listens to it for 5 seconds and, if nothing arrives, opens it again once. A phone
-that is just not playing gets the same short reconnection.
+### A link that carries no sound
+
+A link can be reported open and still carry no sound, on the phone or the PC: Windows' Bluetooth audio driver
+takes the phone's audio and does not pass it on. SoundBridge listens to every link it opens. If nothing arrives
+within 5 seconds, it mutes the phone's stream on this PC and unmutes it again, which gets a stalled stream
+moving and is not audible on a phone that is just not playing. A stream you muted yourself is left alone.
+
+If the first link of the automatic connect is still silent after that, SoundBridge opens it again once, and the
+phone's speaker may take over for a moment.
+
+While the link stays open, SoundBridge looks once a second whether the phone is sending. When it starts to send
+and no sound arrives within about 2 seconds, the stream is restarted the same way, at most twice. The log
+(`%LOCALAPPDATA%\SoundBridge\logs`) records when the phone started and stopped sending, whether sound arrived,
+and on which output device.
 
 ### Phone volume
 
